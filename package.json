@@ -1,0 +1,14 @@
+{
+  "name": "cli-field-update",
+  "version": "1.0.0",
+  "description": "Interactive Contentful CMA CLI for replacing field definitions safely with backup and restore.",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "echo \"No tests configured\""
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs"
+}
