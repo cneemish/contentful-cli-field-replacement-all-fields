@@ -7,6 +7,7 @@ const process = require('node:process');
 const { CmaClient, CmaRequestError, stripSys } = require('./cma');
 const { Prompt } = require('./prompt');
 const { clone, deepEqual, fileExists, toTimestampFolder, writeJson } = require('./utils');
+const { validateEntriesAgainstField, formatFailures } = require('./validation');
 
 const AUTH_CACHE_FILE = path.join(process.cwd(), '.contentful-auth.json');
 
@@ -127,10 +128,7 @@ function toContentTypeUpdatePayload(contentType) {
 
 function toEditorInterfacePayload(editorInterface) {
   const payload = stripSys(editorInterface);
-
-  // The API treats this field as read-only; removing it keeps updates deterministic.
   delete payload.defaultSidebarWidgets;
-
   return payload;
 }
 
@@ -174,7 +172,6 @@ function appSupportsFieldType(appDefinition, field) {
   const entryFieldLocations = locations.filter((location) => location?.location === 'entry-field');
 
   if (entryFieldLocations.length === 0) {
-    // If location info is missing, we cannot confidently validate. We proceed and let CMA enforce constraints.
     return { compatible: true, reason: 'No explicit field type constraints in app definition.' };
   }
 
@@ -266,6 +263,33 @@ async function authenticate(prompt) {
   }
 }
 
+async function chooseTopLevelFlow(prompt) {
+  const options = [
+    { value: 'normal', label: 'Normal field' },
+    { value: 'custom', label: 'Custom Field / JSON object field' },
+  ];
+
+  const choice = await prompt.chooseOne('Select which type of field to replace', options, {
+    toLabel: (option) => option.label,
+  });
+
+  return choice.value;
+}
+
+async function chooseNextAction(prompt) {
+  const options = [
+    { value: 'exit', label: 'Exit' },
+    { value: 'normal', label: 'Replace another normal field' },
+    { value: 'custom', label: 'Replace another custom field / JSON object field' },
+  ];
+
+  const choice = await prompt.chooseOne('What would you like to do next?', options, {
+    toLabel: (option) => option.label,
+  });
+
+  return choice.value;
+}
+
 async function selectContentType(prompt, client) {
   logStep('Fetching content types...');
   const contentTypes = await client.getAllContentTypes();
@@ -301,8 +325,8 @@ async function selectField(prompt, contentType, editorInterface) {
   });
 }
 
-async function createBackup({ client, auth, contentType, field }) {
-  logStep('Creating backup for locales and entries...');
+async function createBackup({ client, auth, contentType, field, editorInterface }) {
+  logStep('Creating backup for locales, entries, content type and editor interface...');
 
   const backupTimestamp = toTimestampFolder(new Date());
   const backupDir = path.join(
@@ -314,9 +338,19 @@ async function createBackup({ client, auth, contentType, field }) {
     contentType.sys.id
   );
 
-  const [locales, entries] = await Promise.all([
+  const editorInterfacePromise = editorInterface
+    ? Promise.resolve(editorInterface)
+    : client.getEditorInterface(contentType.sys.id).catch((error) => {
+        if (error instanceof CmaRequestError && error.status === 404) {
+          return null;
+        }
+        throw error;
+      });
+
+  const [locales, entries, editorInterfaceSnapshot] = await Promise.all([
     client.getAllLocales(),
     client.getAllEntries(contentType.sys.id),
+    editorInterfacePromise,
   ]);
 
   const fieldSnapshots = entries.map((entry) => ({
@@ -325,31 +359,59 @@ async function createBackup({ client, auth, contentType, field }) {
     snapshot: getEntryFieldSnapshot(entry, field.id),
   }));
 
+  const sourceControl = editorInterfaceSnapshot
+    ? getFieldControl(editorInterfaceSnapshot, field.id) || null
+    : null;
+
   await writeJson(path.join(backupDir, 'metadata.json'), {
     createdAt: new Date().toISOString(),
     spaceId: auth.spaceId,
     environmentId: auth.environmentId,
     contentTypeId: contentType.sys.id,
+    contentTypeVersion: contentType.sys.version,
     fieldId: field.id,
+    fieldType: field.type,
+    sourceControl: sourceControl
+      ? {
+          widgetNamespace: sourceControl.widgetNamespace || null,
+          widgetId: sourceControl.widgetId || null,
+        }
+      : null,
+    editorInterfaceVersion: editorInterfaceSnapshot?.sys?.version || null,
     localeCount: locales.length,
     entryCount: entries.length,
   });
 
-  await Promise.all([
+  const writes = [
     writeJson(path.join(backupDir, 'locales.json'), locales),
     writeJson(path.join(backupDir, 'entries.json'), entries),
     writeJson(path.join(backupDir, 'field-values.json'), fieldSnapshots),
-  ]);
+    writeJson(path.join(backupDir, 'content-type.json'), contentType),
+  ];
+
+  if (editorInterfaceSnapshot) {
+    writes.push(writeJson(path.join(backupDir, 'editor-interface.json'), editorInterfaceSnapshot));
+  }
+
+  if (sourceControl) {
+    writes.push(writeJson(path.join(backupDir, 'source-control.json'), sourceControl));
+  }
+
+  await Promise.all(writes);
 
   console.log(`Backup completed: ${backupDir}`);
 
   return {
     backupDir,
     fieldSnapshots,
+    locales,
+    entries,
+    editorInterface: editorInterfaceSnapshot,
+    sourceControl,
   };
 }
 
-async function replaceNormalField({ prompt, client, contentType, selectedField }) {
+async function replaceNormalField({ prompt, client, contentType, selectedField, locales, entries }) {
   logStep('Normal field flow selected.');
   console.log('Provide replacement field JSON inline, or file path, or @<path>.');
 
@@ -388,6 +450,23 @@ async function replaceNormalField({ prompt, client, contentType, selectedField }
     throw new Error('Cannot change field data type. This would risk data loss.');
   }
 
+  logStep('Validating if the new field config can hold current entry data...');
+  const validation = validateEntriesAgainstField({
+    entries,
+    fieldId: selectedField.id,
+    currentField,
+    newField: mergedField,
+    locales,
+  });
+
+  if (!validation.ok) {
+    console.error('\nValidation failed. The new field config cannot hold current data:');
+    console.error(formatFailures(validation.failures));
+    throw new Error('Field cannot be replaced: existing entry values would violate new constraints.');
+  }
+
+  console.log('Pre-update validation passed. Entry values are compatible with the new field config.');
+
   const updatedContentType = clone(contentType);
   updatedContentType.fields = updatedContentType.fields.map((field) =>
     field.id === selectedField.id ? mergedField : field
@@ -411,50 +490,23 @@ async function replaceNormalField({ prompt, client, contentType, selectedField }
   }
 }
 
-async function replaceCustomField({ prompt, client, contentType, selectedField, currentControl, space }) {
-  logStep('Custom field flow selected.');
-  const [installations, appDefinitions] = await Promise.all([
-    client.getAppInstallations(),
-    client.getAppDefinitions(space),
-  ]);
+async function replaceCustomField({
+  client,
+  contentType,
+  selectedField,
+  sourceControl,
+  targetApp,
+}) {
+  logStep('Replacing custom field control on editor interface...');
 
-  if (installations.length === 0) {
-    throw new Error('No app installations found in this environment.');
-  }
-
-  const definitionById = new Map(
-    appDefinitions.map((definition) => [definition.sys?.id, definition])
-  );
-
-  const installChoices = installations.map((installation) => {
-    const appDefinitionId = extractAppDefinitionIdFromInstallation(installation);
-    const definition = definitionById.get(appDefinitionId);
-
-    return {
-      installation,
-      appDefinitionId,
-      appName:
-        definition?.name ||
-        installation?.sys?.id ||
-        appDefinitionId ||
-        'Unknown app',
-      definition,
-    };
-  });
-
-  const selectedApp = await prompt.chooseOne('Select target custom app', installChoices, {
-    toLabel: (choice) => `${choice.appName} [appDefinitionId=${choice.appDefinitionId || 'unknown'}]`,
-  });
-
-  const compatibility = appSupportsFieldType(selectedApp.definition, selectedField);
+  const compatibility = appSupportsFieldType(targetApp.definition, selectedField);
   if (!compatibility.compatible) {
     throw new Error(`${compatibility.reason} Selected field type: ${selectedField.type}.`);
   }
 
   console.log(`Compatibility check: ${compatibility.reason}`);
-  // Proceed directly once compatible: keep existing settings (if any).
-  const settings = currentControl?.settings || {};
-  console.log('Proceeding with direct replacement using fieldId + appDefinitionId.');
+
+  const settings = sourceControl?.settings || {};
 
   const editorInterface = await client.getEditorInterface(contentType.sys.id);
   const controls = Array.isArray(editorInterface.controls)
@@ -465,7 +517,7 @@ async function replaceCustomField({ prompt, client, contentType, selectedField, 
   const replacementControl = {
     fieldId: selectedField.id,
     widgetNamespace: 'app',
-    widgetId: selectedApp.appDefinitionId,
+    widgetId: targetApp.appDefinitionId,
     settings,
   };
 
@@ -561,16 +613,243 @@ async function verifyAndRestoreFieldData({ client, contentTypeId, fieldId, backu
   };
 }
 
+async function buildAppChoices(client, space) {
+  const [installations, appDefinitions] = await Promise.all([
+    client.getAppInstallations(),
+    client.getAppDefinitions(space),
+  ]);
+
+  const definitionById = new Map(
+    appDefinitions.map((definition) => [definition.sys?.id, definition])
+  );
+
+  return installations.map((installation) => {
+    const appDefinitionId = extractAppDefinitionIdFromInstallation(installation);
+    const definition = definitionById.get(appDefinitionId);
+
+    return {
+      installation,
+      appDefinitionId,
+      appName:
+        definition?.name ||
+        installation?.sys?.id ||
+        appDefinitionId ||
+        'Unknown app',
+      definition,
+    };
+  });
+}
+
+async function findContentTypesUsingApp(client, contentTypes, appDefinitionId) {
+  const matches = [];
+
+  for (const contentType of contentTypes) {
+    let editorInterface;
+    try {
+      editorInterface = await client.getEditorInterface(contentType.sys.id);
+    } catch (error) {
+      if (error instanceof CmaRequestError && error.status === 404) {
+        continue;
+      }
+      throw error;
+    }
+
+    const usedFields = (editorInterface.controls || [])
+      .filter(
+        (control) =>
+          control.widgetNamespace === 'app' && control.widgetId === appDefinitionId
+      )
+      .map((control) => control.fieldId);
+
+    if (usedFields.length > 0) {
+      matches.push({ contentType, editorInterface, usedFieldIds: usedFields });
+    }
+  }
+
+  return matches;
+}
+
+async function runNormalFlow({ prompt, auth, client }) {
+  const selectedContentTypeSummary = await selectContentType(prompt, client);
+  const contentType = await client.getContentType(selectedContentTypeSummary.sys.id);
+
+  let editorInterface;
+  try {
+    editorInterface = await client.getEditorInterface(contentType.sys.id);
+  } catch (error) {
+    throw new Error(
+      `Could not fetch editor interface for content type ${contentType.sys.id}. Ensure the content type is activated. ${summarizeError(error)}`
+    );
+  }
+
+  const selectedField = await selectField(prompt, contentType, editorInterface);
+
+  console.log(`\nSelected content type: ${toDisplayName(contentType)}`);
+  console.log(`Selected field: ${formatFieldLabel(selectedField)}`);
+
+  const proceed = await prompt.confirm('Continue with replacement flow?', { defaultYes: true });
+  if (!proceed) {
+    console.log('Stopped by user before changes.');
+    return null;
+  }
+
+  const backup = await createBackup({
+    client,
+    auth,
+    contentType,
+    field: selectedField,
+    editorInterface,
+  });
+
+  await replaceNormalField({
+    prompt,
+    client,
+    contentType,
+    selectedField,
+    locales: backup.locales,
+    entries: backup.entries,
+  });
+
+  const retentionResult = await verifyAndRestoreFieldData({
+    client,
+    contentTypeId: contentType.sys.id,
+    fieldId: selectedField.id,
+    backupSnapshots: backup.fieldSnapshots,
+  });
+
+  return { backup, retentionResult, contentType, selectedField };
+}
+
+async function runCustomFlow({ prompt, auth, client, space }) {
+  logStep('Fetching app installations...');
+  const appChoices = await buildAppChoices(client, space);
+
+  if (appChoices.length === 0) {
+    throw new Error('No app installations found in this environment. Install an app first.');
+  }
+
+  const sourceApp = await prompt.chooseOne('Select the source custom field (app)', appChoices, {
+    toLabel: (choice) =>
+      `${choice.appName} [appDefinitionId=${choice.appDefinitionId || 'unknown'}]`,
+  });
+
+  if (!sourceApp.appDefinitionId) {
+    throw new Error('Selected app installation has no resolvable app definition id.');
+  }
+
+  logStep(`Searching for content types using "${sourceApp.appName}"...`);
+  const contentTypes = await client.getAllContentTypes();
+  const usingMatches = await findContentTypesUsingApp(client, contentTypes, sourceApp.appDefinitionId);
+
+  if (usingMatches.length === 0) {
+    throw new Error(
+      `No content types use app "${sourceApp.appName}" on any field. Nothing to replace.`
+    );
+  }
+
+  const selectedMatch = await prompt.chooseOne(
+    'Select content type that uses this custom field',
+    usingMatches,
+    {
+      toLabel: (match) =>
+        `${toDisplayName(match.contentType)} (uses on: ${match.usedFieldIds.join(', ')})`,
+    }
+  );
+
+  const fullContentType = await client.getContentType(selectedMatch.contentType.sys.id);
+  const usedFieldChoices = fullContentType.fields.filter((field) =>
+    selectedMatch.usedFieldIds.includes(field.id)
+  );
+
+  if (usedFieldChoices.length === 0) {
+    throw new Error('Selected content type does not have any fields using the source app.');
+  }
+
+  const selectedField = await prompt.chooseOne(
+    'Select the field on this content type to replace',
+    usedFieldChoices,
+    { toLabel: (field) => formatFieldLabel(field) }
+  );
+
+  const sourceControl = getFieldControl(selectedMatch.editorInterface, selectedField.id);
+
+  const targetCandidates = appChoices.filter(
+    (choice) =>
+      choice.appDefinitionId && choice.appDefinitionId !== sourceApp.appDefinitionId
+  );
+
+  if (targetCandidates.length === 0) {
+    throw new Error(
+      'No other installed apps available to replace this custom field. Install another app first.'
+    );
+  }
+
+  const targetApp = await prompt.chooseOne(
+    'Select the target custom field (app) to replace with',
+    targetCandidates,
+    {
+      toLabel: (choice) =>
+        `${choice.appName} [appDefinitionId=${choice.appDefinitionId}]`,
+    }
+  );
+
+  logStep('Validating that target app can replace the source on this field...');
+  const compatibility = appSupportsFieldType(targetApp.definition, selectedField);
+  if (!compatibility.compatible) {
+    console.error(`Validation failed: ${compatibility.reason}`);
+    throw new Error('Field cannot be replaced: target app does not support this field type.');
+  }
+  console.log(`Compatibility ok: ${compatibility.reason}`);
+
+  console.log(`\nSelected content type: ${toDisplayName(fullContentType)}`);
+  console.log(`Selected field: ${formatFieldLabel(selectedField)}`);
+  console.log(`Replacing app: ${sourceApp.appName} -> ${targetApp.appName}`);
+
+  const proceed = await prompt.confirm('Continue with replacement flow?', { defaultYes: true });
+  if (!proceed) {
+    console.log('Stopped by user before changes.');
+    return null;
+  }
+
+  const backup = await createBackup({
+    client,
+    auth,
+    contentType: fullContentType,
+    field: selectedField,
+    editorInterface: selectedMatch.editorInterface,
+  });
+
+  await replaceCustomField({
+    client,
+    contentType: fullContentType,
+    selectedField,
+    sourceControl,
+    targetApp,
+  });
+
+  const retentionResult = await verifyAndRestoreFieldData({
+    client,
+    contentTypeId: fullContentType.sys.id,
+    fieldId: selectedField.id,
+    backupSnapshots: backup.fieldSnapshots,
+  });
+
+  return { backup, retentionResult, contentType: fullContentType, selectedField };
+}
+
 async function run() {
   if (process.argv.includes('--help') || process.argv.includes('-h')) {
     console.log('Usage: npm start');
     console.log('');
     console.log('Interactive flow:');
     console.log('1. Enter CMA auth (token, space, environment, host).');
-    console.log('2. Select content type and field.');
-    console.log('3. Backup all locales + entries.');
-    console.log('4. Replace normal/custom field config.');
-    console.log('5. Validate retention and auto-restore mismatched entries.');
+    console.log('2. Choose flow: Normal field OR Custom Field / JSON object field.');
+    console.log('3. Normal: pick CT, pick field, provide replacement JSON, pre-validate against entries.');
+    console.log('4. Custom: pick source app, pick a CT that uses it, pick a field, pick target app.');
+    console.log('5. Backup all locales + entries.');
+    console.log('6. Apply replacement.');
+    console.log('7. Validate retention and auto-restore mismatched entries.');
+    console.log('8. Choose next action: Exit, replace another normal field, or replace another custom field.');
     return;
   }
 
@@ -580,72 +859,30 @@ async function run() {
     console.log('Contentful Field Replacement CLI');
 
     const { auth, client, space } = await authenticate(prompt);
+    let flow = await chooseTopLevelFlow(prompt);
 
-    const selectedContentTypeSummary = await selectContentType(prompt, client);
-    const contentType = await client.getContentType(selectedContentTypeSummary.sys.id);
+    while (true) {
+      const result = flow === 'normal'
+        ? await runNormalFlow({ prompt, auth, client })
+        : await runCustomFlow({ prompt, auth, client, space });
 
-    let editorInterface;
-    try {
-      editorInterface = await client.getEditorInterface(contentType.sys.id);
-    } catch (error) {
-      throw new Error(
-        `Could not fetch editor interface for content type ${contentType.sys.id}. Ensure the content type is activated. ${summarizeError(error)}`
-      );
+      if (result) {
+        console.log('\nFlow completed successfully.');
+        console.log(`Backup path: ${result.backup.backupDir}`);
+        console.log(`Entries checked: ${result.backup.fieldSnapshots.length}`);
+        console.log(`Mismatches detected: ${result.retentionResult.mismatchCount}`);
+        console.log(`Entries restored: ${result.retentionResult.restoredCount}`);
+        console.log(`Entries republished: ${result.retentionResult.republishedCount}`);
+      }
+
+      const next = await chooseNextAction(prompt);
+      if (next === 'exit') {
+        console.log('\nExiting. Goodbye.');
+        break;
+      }
+
+      flow = next;
     }
-
-    const selectedField = await selectField(prompt, contentType, editorInterface);
-    const currentControl = getFieldControl(editorInterface, selectedField.id);
-
-    console.log(`\nSelected content type: ${toDisplayName(contentType)}`);
-    console.log(`Selected field: ${formatFieldLabel(selectedField)}`);
-
-    const proceed = await prompt.confirm('Continue with replacement flow?', {
-      defaultYes: true,
-    });
-
-    if (!proceed) {
-      console.log('Stopped by user before changes.');
-      return;
-    }
-
-    const backup = await createBackup({
-      client,
-      auth,
-      contentType,
-      field: selectedField,
-    });
-
-    if (isCustomFieldControl(currentControl)) {
-      await replaceCustomField({
-        prompt,
-        client,
-        contentType,
-        selectedField,
-        currentControl,
-        space,
-      });
-    } else {
-      await replaceNormalField({
-        prompt,
-        client,
-        contentType,
-        selectedField,
-      });
-    }
-
-    const retentionResult = await verifyAndRestoreFieldData({
-      client,
-      contentTypeId: contentType.sys.id,
-      fieldId: selectedField.id,
-      backupSnapshots: backup.fieldSnapshots,
-    });
-
-    console.log('\nFlow completed successfully.');
-    console.log(`Backup path: ${backup.backupDir}`);
-    console.log(`Entries checked: ${backup.fieldSnapshots.length}`);
-    console.log(`Mismatches detected: ${retentionResult.mismatchCount}`);
-    console.log(`Entries restored: ${retentionResult.restoredCount}`);
-    console.log(`Entries republished: ${retentionResult.republishedCount}`);
   } catch (error) {
     console.error(`\nFailed: ${summarizeError(error)}`);
     process.exitCode = 1;

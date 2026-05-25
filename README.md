@@ -1,25 +1,34 @@
 # Contentful Field Replacement CLI
 
-Interactive CLI to replace a field configuration in a Contentful content type using CMA API, with automatic backups and post-change data retention checks.
+Interactive CLI to replace a field on a Contentful content type using the CMA API. Supports two flows:
 
-## What it does
+- **Normal field**: change a field's config (name, validations, localized, required, etc.).
+- **Custom field / JSON object field**: swap the installed app that backs a field's editor on the content type's editor interface.
 
-1. Interactive auth input for:
-   - CMA token (`Authorization: Bearer <token>`)
-   - Space ID
-   - Environment ID
-   - CMA host (`api.contentful.com` by default)
-2. Validates token by calling:
-   - `GET /spaces/{space_id}`
-   - `GET /spaces/{space_id}/environments/{environment_id}`
-3. Fetches content types and lets you select one.
-4. Fetches fields and lets you select one field to replace.
-5. Creates backup for all entries and locales before changes.
-6. Runs one of two flows:
-   - Normal field flow: provide replacement field JSON, type-checked.
-   - Custom field flow: lists installed apps, and if compatible, directly updates editor interface control using `fieldId` + `appDefinitionId` (keeps existing widget settings).
-7. Validates field data retention on entries.
-8. If data mismatch is detected, restores field data from backup and republishes entries that were previously published.
+Both flows take a backup of all entries first and auto-restore field values if a mismatch is detected after the update.
+
+## Interactive flow
+
+1. Authenticate (CMA token, Space ID, Environment ID, CMA host).
+2. **Select which type of field to replace**: Normal field or Custom field / JSON object field.
+3. Normal field path:
+   - Pick a content type.
+   - Pick a field on that content type.
+   - Provide the replacement field JSON (inline, file path, or `@<path>`).
+   - The CLI validates the new config can hold current entry data (type signature, validations, required, localized).
+   - On pass, backup entries + locales, then update + publish the content type.
+   - On fail, the CLI exits with a clear error and does not modify anything.
+4. Custom field path:
+   - Pick the source custom field (an installed app).
+   - The CLI scans all content types' editor interfaces to find ones using that app.
+   - Pick a content type that uses the source app.
+   - Pick the field on that content type to replace.
+   - Pick a target installed app to replace with (excludes the source app).
+   - The CLI verifies the target app's `entry-field` location supports the field's type.
+   - On pass, backup entries + locales, then update the editor interface to point the field at the target app.
+   - On fail, the CLI exits with a clear error and does not modify anything.
+5. After the update, the CLI validates entry data retention. If any entry's field value changed, it restores from backup and republishes entries that were previously published.
+6. The CLI then asks what to do next: **Exit**, **Replace another normal field**, or **Replace another custom field**. Choosing one of the latter two loops back to step 3 or 4 using the same authenticated session — handy for repetitive updates across multiple fields/content types.
 
 ## Run
 
@@ -29,23 +38,22 @@ npm start
 
 ## Backup output
 
-Backups are created under:
-
 ```text
 backup/<timestamp>/<spaceId>/<environmentId>/<contentTypeId>/
 ```
 
 Files:
-- `metadata.json`
-- `locales.json`
-- `entries.json`
-- `field-values.json`
+- `metadata.json` — snapshot info (spaceId, envId, content type id+version, field id+type, source control summary, editor interface version, counts).
+- `locales.json` — all locales for the environment.
+- `entries.json` — full entries for the content type (every field, every locale).
+- `field-values.json` — per-entry isolated snapshot of the selected field's value (works for normal and custom/JSON-object fields).
+- `content-type.json` — full content type definition (lets you restore fields/validations manually).
+- `editor-interface.json` — full editor interface (lets you restore the previous app/widget binding for the field).
+- `source-control.json` — just the previous control entry for the selected field (convenience for custom-field rollback).
 
 ## Replacement field JSON format (normal field)
 
-You can pass inline JSON or file path (or `@path`).
-
-Example:
+Inline JSON or file path (or `@path`) is accepted.
 
 ```json
 {
@@ -58,13 +66,25 @@ Example:
 }
 ```
 
-Notes:
-- `id` must match selected field id (if provided).
-- `type` must match selected field type (if provided).
+Rules:
+- `id` must match the selected field id (if provided).
+- `type` must match the selected field type (if provided).
 - Data type changes are blocked.
+- Pre-update validation: existing entry values must satisfy the new `validations`; toggling `required` on or `localized` off must not orphan any data.
+
+## Pre-update validations (normal field)
+
+Checked against entries before any write:
+- `size` (string length, array length)
+- `range` (number)
+- `regexp` / `prohibitRegexp` (string)
+- `in` (enum)
+- `dateRange` (date)
+- `required: true` becoming the new state — every entry's default-locale value must be non-empty.
+- `localized: false` becoming the new state — no non-default locale may hold data.
 
 ## Important
 
-- Use a token with required CMA permissions for content types, entries, editor interfaces, and apps.
+- Use a CMA token with permissions for content types, entries, editor interfaces, and apps.
 - Run first in a non-production environment.
-- The CLI updates content model and editor interface directly using CMA API.
+- The CLI updates the content model and editor interface directly via CMA.
