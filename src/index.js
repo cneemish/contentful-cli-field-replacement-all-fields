@@ -325,8 +325,13 @@ async function selectField(prompt, contentType, editorInterface) {
   });
 }
 
-async function createBackup({ client, auth, contentType, field, editorInterface }) {
-  logStep('Creating backup for locales, entries, content type and editor interface...');
+async function createBackup({ client, auth, contentType, field, fields, editorInterface }) {
+  const fieldList = Array.isArray(fields) && fields.length > 0 ? fields : [field];
+  if (!fieldList[0]) {
+    throw new Error('createBackup requires at least one field.');
+  }
+
+  logStep(`Creating backup for ${fieldList.length} field(s), locales, entries, content type and editor interface...`);
 
   const backupTimestamp = toTimestampFolder(new Date());
   const backupDir = path.join(
@@ -353,15 +358,20 @@ async function createBackup({ client, auth, contentType, field, editorInterface 
     editorInterfacePromise,
   ]);
 
-  const fieldSnapshots = entries.map((entry) => ({
-    entryId: entry.sys.id,
-    wasPublished: Boolean(entry.sys.publishedVersion),
-    snapshot: getEntryFieldSnapshot(entry, field.id),
-  }));
+  const snapshotsByFieldId = {};
+  const sourceControlsByFieldId = {};
 
-  const sourceControl = editorInterfaceSnapshot
-    ? getFieldControl(editorInterfaceSnapshot, field.id) || null
-    : null;
+  for (const f of fieldList) {
+    snapshotsByFieldId[f.id] = entries.map((entry) => ({
+      entryId: entry.sys.id,
+      wasPublished: Boolean(entry.sys.publishedVersion),
+      snapshot: getEntryFieldSnapshot(entry, f.id),
+    }));
+
+    sourceControlsByFieldId[f.id] = editorInterfaceSnapshot
+      ? getFieldControl(editorInterfaceSnapshot, f.id) || null
+      : null;
+  }
 
   await writeJson(path.join(backupDir, 'metadata.json'), {
     createdAt: new Date().toISOString(),
@@ -369,14 +379,16 @@ async function createBackup({ client, auth, contentType, field, editorInterface 
     environmentId: auth.environmentId,
     contentTypeId: contentType.sys.id,
     contentTypeVersion: contentType.sys.version,
-    fieldId: field.id,
-    fieldType: field.type,
-    sourceControl: sourceControl
-      ? {
-          widgetNamespace: sourceControl.widgetNamespace || null,
-          widgetId: sourceControl.widgetId || null,
-        }
-      : null,
+    fields: fieldList.map((f) => ({
+      fieldId: f.id,
+      fieldType: f.type,
+      sourceControl: sourceControlsByFieldId[f.id]
+        ? {
+            widgetNamespace: sourceControlsByFieldId[f.id].widgetNamespace || null,
+            widgetId: sourceControlsByFieldId[f.id].widgetId || null,
+          }
+        : null,
+    })),
     editorInterfaceVersion: editorInterfaceSnapshot?.sys?.version || null,
     localeCount: locales.length,
     entryCount: entries.length,
@@ -385,7 +397,7 @@ async function createBackup({ client, auth, contentType, field, editorInterface 
   const writes = [
     writeJson(path.join(backupDir, 'locales.json'), locales),
     writeJson(path.join(backupDir, 'entries.json'), entries),
-    writeJson(path.join(backupDir, 'field-values.json'), fieldSnapshots),
+    writeJson(path.join(backupDir, 'field-values.json'), snapshotsByFieldId),
     writeJson(path.join(backupDir, 'content-type.json'), contentType),
   ];
 
@@ -393,21 +405,27 @@ async function createBackup({ client, auth, contentType, field, editorInterface 
     writes.push(writeJson(path.join(backupDir, 'editor-interface.json'), editorInterfaceSnapshot));
   }
 
-  if (sourceControl) {
-    writes.push(writeJson(path.join(backupDir, 'source-control.json'), sourceControl));
+  if (Object.values(sourceControlsByFieldId).some((c) => c !== null)) {
+    writes.push(writeJson(path.join(backupDir, 'source-controls.json'), sourceControlsByFieldId));
   }
 
   await Promise.all(writes);
 
   console.log(`Backup completed: ${backupDir}`);
 
+  const totalSnapshotCount = Object.values(snapshotsByFieldId).reduce(
+    (sum, arr) => sum + arr.length,
+    0
+  );
+
   return {
     backupDir,
-    fieldSnapshots,
+    snapshotsByFieldId,
+    sourceControlsByFieldId,
     locales,
     entries,
     editorInterface: editorInterfaceSnapshot,
-    sourceControl,
+    totalSnapshotCount,
   };
 }
 
@@ -493,42 +511,50 @@ async function replaceNormalField({ prompt, client, contentType, selectedField, 
 async function replaceCustomField({
   client,
   contentType,
-  selectedField,
-  sourceControl,
+  selectedFields,
+  sourceControlsByFieldId,
   targetApp,
 }) {
-  logStep('Replacing custom field control on editor interface...');
-
-  const compatibility = appSupportsFieldType(targetApp.definition, selectedField);
-  if (!compatibility.compatible) {
-    throw new Error(`${compatibility.reason} Selected field type: ${selectedField.type}.`);
+  if (!Array.isArray(selectedFields) || selectedFields.length === 0) {
+    throw new Error('replaceCustomField requires at least one selected field.');
   }
 
-  console.log(`Compatibility check: ${compatibility.reason}`);
+  if (!targetApp?.appDefinitionId) {
+    throw new Error('Unable to resolve target app definition id for selected app installation.');
+  }
 
-  const settings = sourceControl?.settings || {};
+  logStep(`Replacing custom field control on ${selectedFields.length} field(s) in a single editor-interface update...`);
+
+  for (const field of selectedFields) {
+    const compatibility = appSupportsFieldType(targetApp.definition, field);
+    if (!compatibility.compatible) {
+      throw new Error(
+        `${compatibility.reason} Field ${field.id} (type ${field.type}) cannot be replaced.`
+      );
+    }
+    console.log(`  - ${field.id}: ${compatibility.reason}`);
+  }
 
   const editorInterface = await client.getEditorInterface(contentType.sys.id);
   const controls = Array.isArray(editorInterface.controls)
     ? [...editorInterface.controls]
     : [];
 
-  const existingIndex = controls.findIndex((control) => control.fieldId === selectedField.id);
-  const replacementControl = {
-    fieldId: selectedField.id,
-    widgetNamespace: 'app',
-    widgetId: targetApp.appDefinitionId,
-    settings,
-  };
+  for (const field of selectedFields) {
+    const settings = sourceControlsByFieldId?.[field.id]?.settings || {};
+    const replacementControl = {
+      fieldId: field.id,
+      widgetNamespace: 'app',
+      widgetId: targetApp.appDefinitionId,
+      settings,
+    };
 
-  if (!replacementControl.widgetId) {
-    throw new Error('Unable to resolve target app definition id for selected app installation.');
-  }
-
-  if (existingIndex >= 0) {
-    controls[existingIndex] = replacementControl;
-  } else {
-    controls.push(replacementControl);
+    const existingIndex = controls.findIndex((control) => control.fieldId === field.id);
+    if (existingIndex >= 0) {
+      controls[existingIndex] = replacementControl;
+    } else {
+      controls.push(replacementControl);
+    }
   }
 
   const payload = toEditorInterfacePayload({
@@ -537,68 +563,92 @@ async function replaceCustomField({
   });
 
   await client.updateEditorInterface(contentType.sys.id, payload, editorInterface.sys.version);
-  console.log('Editor interface updated with new custom app control.');
+  console.log(`Editor interface updated. ${selectedFields.length} field(s) now bound to ${targetApp.appName}.`);
 }
 
-async function verifyAndRestoreFieldData({ client, contentTypeId, fieldId, backupSnapshots }) {
-  logStep('Validating entry data retention...');
+async function verifyAndRestoreFieldData({ client, contentTypeId, snapshotsByFieldId }) {
+  logStep('Validating entry data retention for replaced field(s)...');
 
+  const fieldIds = Object.keys(snapshotsByFieldId);
   const currentEntries = await client.getAllEntries(contentTypeId);
   const currentById = new Map(currentEntries.map((entry) => [entry.sys.id, entry]));
 
-  const mismatches = backupSnapshots.filter((snapshot) => {
-    const entry = currentById.get(snapshot.entryId);
-    if (!entry) {
-      return true;
+  const restorePlans = new Map(); // entryId -> { wasPublished, fields: { fieldId -> snapshot } }
+  let mismatchCount = 0;
+
+  for (const fieldId of fieldIds) {
+    const snapshots = snapshotsByFieldId[fieldId];
+    const mismatches = snapshots.filter((snapshot) => {
+      const entry = currentById.get(snapshot.entryId);
+      if (!entry) {
+        return true;
+      }
+      const currentSnapshot = getEntryFieldSnapshot(entry, fieldId);
+      return !deepEqual(currentSnapshot, snapshot.snapshot);
+    });
+
+    if (mismatches.length === 0) {
+      console.log(`  - ${fieldId}: data retention OK`);
+      continue;
     }
 
-    const currentSnapshot = getEntryFieldSnapshot(entry, fieldId);
-    return !deepEqual(currentSnapshot, snapshot.snapshot);
-  });
+    console.warn(`  - ${fieldId}: ${mismatches.length} entries with mismatch (queued for restore)`);
+    mismatchCount += mismatches.length;
 
-  if (mismatches.length === 0) {
-    console.log('Data retention validated for all entries. No restore needed.');
-    return {
-      mismatchCount: 0,
-      restoredCount: 0,
-      republishedCount: 0,
-    };
+    for (const item of mismatches) {
+      const existing = restorePlans.get(item.entryId);
+      if (existing) {
+        existing.fields[fieldId] = item.snapshot;
+      } else {
+        restorePlans.set(item.entryId, {
+          wasPublished: item.wasPublished,
+          fields: { [fieldId]: item.snapshot },
+        });
+      }
+    }
   }
 
-  console.warn(`Detected ${mismatches.length} entries with field-value mismatch. Restoring from backup...`);
+  if (restorePlans.size === 0) {
+    console.log('Data retention validated for all fields. No restore needed.');
+    return { mismatchCount: 0, restoredCount: 0, republishedCount: 0 };
+  }
+
+  console.warn(`Restoring ${restorePlans.size} entries (one PUT per entry, covering all affected fields)...`);
 
   let restoredCount = 0;
   let republishedCount = 0;
 
-  for (const item of mismatches) {
-    const latestEntry = await client.getEntry(item.entryId);
+  for (const [entryId, plan] of restorePlans) {
+    const latestEntry = await client.getEntry(entryId);
     const nextEntry = clone(latestEntry);
 
     if (!nextEntry.fields) {
       nextEntry.fields = {};
     }
 
-    if (item.snapshot.exists) {
-      nextEntry.fields[fieldId] = clone(item.snapshot.value);
-    } else {
-      delete nextEntry.fields[fieldId];
+    for (const [fieldId, snapshot] of Object.entries(plan.fields)) {
+      if (snapshot.exists) {
+        nextEntry.fields[fieldId] = clone(snapshot.value);
+      } else {
+        delete nextEntry.fields[fieldId];
+      }
     }
 
     const updatedEntry = await client.updateEntry(
-      item.entryId,
+      entryId,
       stripSys(nextEntry),
       latestEntry.sys.version
     );
 
     restoredCount += 1;
 
-    if (item.wasPublished) {
+    if (plan.wasPublished) {
       try {
-        await client.publishEntry(item.entryId, updatedEntry.sys.version);
+        await client.publishEntry(entryId, updatedEntry.sys.version);
         republishedCount += 1;
       } catch (error) {
         console.warn(
-          `Failed to republish entry ${item.entryId} after restore: ${summarizeError(error)}`
+          `Failed to republish entry ${entryId} after restore: ${summarizeError(error)}`
         );
       }
     }
@@ -607,7 +657,7 @@ async function verifyAndRestoreFieldData({ client, contentTypeId, fieldId, backu
   console.log(`Restore complete. Restored ${restoredCount} entries.`);
 
   return {
-    mismatchCount: mismatches.length,
+    mismatchCount,
     restoredCount,
     republishedCount,
   };
@@ -697,7 +747,7 @@ async function runNormalFlow({ prompt, auth, client }) {
     client,
     auth,
     contentType,
-    field: selectedField,
+    fields: [selectedField],
     editorInterface,
   });
 
@@ -713,11 +763,10 @@ async function runNormalFlow({ prompt, auth, client }) {
   const retentionResult = await verifyAndRestoreFieldData({
     client,
     contentTypeId: contentType.sys.id,
-    fieldId: selectedField.id,
-    backupSnapshots: backup.fieldSnapshots,
+    snapshotsByFieldId: backup.snapshotsByFieldId,
   });
 
-  return { backup, retentionResult, contentType, selectedField };
+  return { backup, retentionResult, contentType, selectedFields: [selectedField] };
 }
 
 async function runCustomFlow({ prompt, auth, client, space }) {
@@ -765,13 +814,17 @@ async function runCustomFlow({ prompt, auth, client, space }) {
     throw new Error('Selected content type does not have any fields using the source app.');
   }
 
-  const selectedField = await prompt.chooseOne(
-    'Select the field on this content type to replace',
-    usedFieldChoices,
-    { toLabel: (field) => formatFieldLabel(field) }
-  );
-
-  const sourceControl = getFieldControl(selectedMatch.editorInterface, selectedField.id);
+  let selectedFields;
+  if (usedFieldChoices.length === 1) {
+    selectedFields = [usedFieldChoices[0]];
+    console.log(`\nOnly one field on this content type uses ${sourceApp.appName}: ${formatFieldLabel(selectedFields[0])}`);
+  } else {
+    selectedFields = await prompt.chooseMany(
+      `Select one or more fields on ${toDisplayName(fullContentType)} to replace`,
+      usedFieldChoices,
+      { toLabel: (field) => formatFieldLabel(field) }
+    );
+  }
 
   const targetCandidates = appChoices.filter(
     (choice) =>
@@ -793,16 +846,25 @@ async function runCustomFlow({ prompt, auth, client, space }) {
     }
   );
 
-  logStep('Validating that target app can replace the source on this field...');
-  const compatibility = appSupportsFieldType(targetApp.definition, selectedField);
-  if (!compatibility.compatible) {
-    console.error(`Validation failed: ${compatibility.reason}`);
-    throw new Error('Field cannot be replaced: target app does not support this field type.');
+  logStep('Validating that target app can replace the source on selected field(s)...');
+  const incompatibleFields = [];
+  for (const field of selectedFields) {
+    const compatibility = appSupportsFieldType(targetApp.definition, field);
+    if (!compatibility.compatible) {
+      incompatibleFields.push({ field, reason: compatibility.reason });
+    } else {
+      console.log(`  - ${field.id} (${field.type}): ${compatibility.reason}`);
+    }
   }
-  console.log(`Compatibility ok: ${compatibility.reason}`);
+  if (incompatibleFields.length > 0) {
+    for (const { field, reason } of incompatibleFields) {
+      console.error(`  - ${field.id} (${field.type}): ${reason}`);
+    }
+    throw new Error('One or more fields cannot be replaced: target app does not support their type.');
+  }
 
   console.log(`\nSelected content type: ${toDisplayName(fullContentType)}`);
-  console.log(`Selected field: ${formatFieldLabel(selectedField)}`);
+  console.log(`Selected field(s): ${selectedFields.map((f) => f.id).join(', ')}`);
   console.log(`Replacing app: ${sourceApp.appName} -> ${targetApp.appName}`);
 
   const proceed = await prompt.confirm('Continue with replacement flow?', { defaultYes: true });
@@ -815,26 +877,25 @@ async function runCustomFlow({ prompt, auth, client, space }) {
     client,
     auth,
     contentType: fullContentType,
-    field: selectedField,
+    fields: selectedFields,
     editorInterface: selectedMatch.editorInterface,
   });
 
   await replaceCustomField({
     client,
     contentType: fullContentType,
-    selectedField,
-    sourceControl,
+    selectedFields,
+    sourceControlsByFieldId: backup.sourceControlsByFieldId,
     targetApp,
   });
 
   const retentionResult = await verifyAndRestoreFieldData({
     client,
     contentTypeId: fullContentType.sys.id,
-    fieldId: selectedField.id,
-    backupSnapshots: backup.fieldSnapshots,
+    snapshotsByFieldId: backup.snapshotsByFieldId,
   });
 
-  return { backup, retentionResult, contentType: fullContentType, selectedField };
+  return { backup, retentionResult, contentType: fullContentType, selectedFields };
 }
 
 async function run() {
@@ -845,7 +906,8 @@ async function run() {
     console.log('1. Enter CMA auth (token, space, environment, host).');
     console.log('2. Choose flow: Normal field OR Custom Field / JSON object field.');
     console.log('3. Normal: pick CT, pick field, provide replacement JSON, pre-validate against entries.');
-    console.log('4. Custom: pick source app, pick a CT that uses it, pick a field, pick target app.');
+    console.log('4. Custom: pick source app, pick a CT that uses it, pick one OR multiple fields, pick target app.');
+    console.log('   Multi-field selection bundles all replacements into a single editor-interface update.');
     console.log('5. Backup all locales + entries.');
     console.log('6. Apply replacement.');
     console.log('7. Validate retention and auto-restore mismatched entries.');
@@ -869,7 +931,8 @@ async function run() {
       if (result) {
         console.log('\nFlow completed successfully.');
         console.log(`Backup path: ${result.backup.backupDir}`);
-        console.log(`Entries checked: ${result.backup.fieldSnapshots.length}`);
+        console.log(`Fields replaced: ${result.selectedFields.map((f) => f.id).join(', ')}`);
+        console.log(`Entry snapshots taken: ${result.backup.totalSnapshotCount}`);
         console.log(`Mismatches detected: ${result.retentionResult.mismatchCount}`);
         console.log(`Entries restored: ${result.retentionResult.restoredCount}`);
         console.log(`Entries republished: ${result.retentionResult.republishedCount}`);

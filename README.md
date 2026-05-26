@@ -21,11 +21,11 @@ Both flows take a backup of all entries first and auto-restore field values if a
 4. Custom field path:
    - Pick the source custom field (an installed app).
    - The CLI scans all content types' editor interfaces to find ones using that app.
-   - Pick a content type that uses the source app.
-   - Pick the field on that content type to replace.
+   - Pick a content type that uses the source app. The display shows which fields each content type uses it on.
+   - Pick one OR multiple fields on that content type to replace. When the same app is used by several fields on the same content type, select all of them (e.g. `1,3` or `1-3` or `all`) and the CLI bundles the replacements into a **single editor-interface PUT**.
    - Pick a target installed app to replace with (excludes the source app).
-   - The CLI verifies the target app's `entry-field` location supports the field's type.
-   - On pass, backup entries + locales, then update the editor interface to point the field at the target app.
+   - The CLI verifies the target app's `entry-field` location supports the field type for every selected field; if any field is incompatible the run is aborted with no changes.
+   - On pass, backup entries + locales (per selected field), then perform the single editor-interface update.
    - On fail, the CLI exits with a clear error and does not modify anything.
 5. After the update, the CLI validates entry data retention. If any entry's field value changed, it restores from backup and republishes entries that were previously published.
 6. The CLI then asks what to do next: **Exit**, **Replace another normal field**, or **Replace another custom field**. Choosing one of the latter two loops back to step 3 or 4 using the same authenticated session — handy for repetitive updates across multiple fields/content types.
@@ -46,10 +46,10 @@ Files:
 - `metadata.json` — snapshot info (spaceId, envId, content type id+version, field id+type, source control summary, editor interface version, counts).
 - `locales.json` — all locales for the environment.
 - `entries.json` — full entries for the content type (every field, every locale).
-- `field-values.json` — per-entry isolated snapshot of the selected field's value (works for normal and custom/JSON-object fields).
+- `field-values.json` — per-entry isolated snapshot of each selected field's value, keyed by fieldId: `{ "<fieldId>": [snapshots...] }`. Works for normal and custom/JSON-object fields, single or multi-field runs.
 - `content-type.json` — full content type definition (lets you restore fields/validations manually).
-- `editor-interface.json` — full editor interface (lets you restore the previous app/widget binding for the field).
-- `source-control.json` — just the previous control entry for the selected field (convenience for custom-field rollback).
+- `editor-interface.json` — full editor interface (lets you restore the previous app/widget binding for any field).
+- `source-controls.json` — previous control entry for each selected field, keyed by fieldId. Convenience for custom-field rollback, especially when multiple fields were swapped in one go.
 
 ## Replacement field JSON format (normal field)
 
